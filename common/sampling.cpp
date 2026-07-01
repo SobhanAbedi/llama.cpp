@@ -295,19 +295,57 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         }
     }
 
+    const bool has_reasoning_budget_tags = !params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty();
+
+    if (params.reasoning_hints.enabled) {
+        if (params.reasoning_budget_tokens < 0) {
+            throw std::runtime_error("reasoning_hints requires reasoning_budget_tokens >= 0");
+        }
+        if (params.reasoning_hints.wait_paragraph < 0 ||
+            params.reasoning_hints.wait_newline   < 0 ||
+            params.reasoning_hints.wait_sentence  < 0) {
+            throw std::runtime_error("reasoning_hints requires paragraph, newline, and sentence wait budgets");
+        }
+        if (params.reasoning_hints.log_intervals < 0) {
+            throw std::runtime_error("reasoning_hints log intervals must be >= 0");
+        }
+        if (params.reasoning_hints.log_first_point < 1 || params.reasoning_hints.log_first_point > 5) {
+            throw std::runtime_error("reasoning_hints first log point must be between 1 and 5");
+        }
+        const int32_t frequency_multiplier = params.reasoning_hints.frequency_multiplier;
+        if (frequency_multiplier < 0 ||
+            (frequency_multiplier != 0 && (frequency_multiplier & (frequency_multiplier - 1)) != 0)) {
+            throw std::runtime_error("reasoning_hints frequency multiplier must be 0 or a power of 2");
+        }
+        if (params.reasoning_hints.min_interval < 0) {
+            throw std::runtime_error("reasoning_hints minimum interval must be >= 0");
+        }
+
+        const bool has_periodic_schedule = frequency_multiplier > 0 && !params.reasoning_hints.fixed_template.empty();
+        const bool has_explicit_log   = !params.reasoning_hints.log_templates.empty();
+        const bool has_auto_log       = params.reasoning_hints.log_intervals > 0 &&
+                                        (!params.reasoning_hints.fixed_template.empty() ||
+                                         !params.reasoning_hints.log_tail_templates.empty());
+        if (!has_periodic_schedule && !has_explicit_log && !has_auto_log) {
+            throw std::runtime_error("reasoning_hints requires a periodic template, explicit log templates, or generated log intervals");
+        }
+        if (params.reasoning_hints.min_remaining_ratio < 0) {
+            throw std::runtime_error("reasoning_hints min remaining ratio must be >= 0");
+        }
+    }
+
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+    if (has_reasoning_budget_tags && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || params.reasoning_hints.enabled)) {
         rbudget = common_reasoning_budget_init(
             vocab,
             params.reasoning_budget_start,
             params.reasoning_budget_end,
             params.reasoning_budget_forced,
-            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
+            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens,
+            REASONING_BUDGET_IDLE,
+            params.reasoning_hints);
 
-        for (const auto & token : prefill_tokens) {
-            llama_sampler_accept(rbudget, token);
-            LOG_DBG("%s: reasoning-budget accepted prefill token (%d)\n", __func__, token);
-        }
+        common_reasoning_budget_prefill(rbudget, prefill_tokens);
     }
 
     if (params.has_logit_bias()) {

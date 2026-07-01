@@ -3171,6 +3171,116 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_MESSAGE"));
     add_opt(common_arg(
+        {"--reasoning-hints"},
+        {"--no-reasoning-hints"},
+        "whether to inject configured hints inside the reasoning section (default: disabled)",
+        [](common_params & params, bool value) {
+            params.sampling.reasoning_hints.enabled = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS"));
+    add_opt(common_arg(
+        {"--reasoning-hints-frequency-multiplier"}, "N",
+        "power-of-two multiplier for periodic reasoning hint frequency, or 0 to disable periodic hints",
+        [](common_params & params, int value) {
+            if (value < 0 || (value != 0 && (value & (value - 1)) != 0)) {
+                throw std::invalid_argument("expected 0 or a power of 2");
+            }
+            params.sampling.reasoning_hints.frequency_multiplier = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_FREQUENCY_MULTIPLIER"));
+    add_opt(common_arg(
+        {"--reasoning-hints-min-interval"}, "N",
+        "minimum token interval for periodic reasoning hints",
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_hints.min_interval = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_MIN_INTERVAL"));
+    add_opt(common_arg(
+        {"--reasoning-hints-fixed-template"}, "TEXT",
+        "template used for periodic reasoning hints and generated log points without a dedicated template",
+        [](common_params & params, const std::string & value) {
+            params.sampling.reasoning_hints.fixed_template = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_FIXED_TEMPLATE"));
+    add_opt(common_arg(
+        {"--reasoning-hints-log-intervals"}, "N",
+        "number of generated logarithmic reasoning hint points starting at --reasoning-hints-log-first-point",
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_hints.log_intervals = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_LOG_INTERVALS"));
+    add_opt(common_arg(
+        {"--reasoning-hints-log-first-point"}, "N",
+        "first generated logarithmic point: N maps to 1 - 1/(2^N), from 1 through 5",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 5) { throw std::invalid_argument("expected a value from 1 through 5"); }
+            params.sampling.reasoning_hints.log_first_point = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_LOG_FIRST_POINT"));
+    add_opt(common_arg(
+        {"--reasoning-hints-log-templates"}, "TEXT",
+        "templates for the final generated logarithmic hint points, separated by '||'; assigned from the end",
+        [](common_params & params, const std::string & value) {
+            auto parts = string_split(value, "||");
+            params.sampling.reasoning_hints.log_tail_templates.clear();
+            for (const auto & part : parts) {
+                if (part.empty()) {
+                    throw std::invalid_argument("empty log template");
+                }
+                params.sampling.reasoning_hints.log_tail_templates.push_back(part);
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_LOG_TEMPLATES"));
+    add_opt(common_arg(
+        {"--reasoning-hints-log-template"}, "FRACTION=TEXT",
+        "template for a logarithmic reasoning hint point, e.g. 0.5='I have {{remaining}} tokens left'; repeatable",
+        [](common_params & params, const std::string & value) {
+            const size_t eq = value.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= value.size()) {
+                throw std::invalid_argument("expected FRACTION=TEXT");
+            }
+            const double fraction = std::stod(value.substr(0, eq));
+            if (fraction <= 0.0 || fraction >= 1.0) {
+                throw std::invalid_argument("fraction must be between 0 and 1");
+            }
+            params.sampling.reasoning_hints.log_templates[fraction] = value.substr(eq + 1);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_LOG_TEMPLATE"));
+    add_opt(common_arg(
+        {"--reasoning-hints-wait-paragraph"}, "N",
+        "tokens to wait for a paragraph boundary before injecting a pending reasoning hint",
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_hints.wait_paragraph = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_WAIT_PARAGRAPH"));
+    add_opt(common_arg(
+        {"--reasoning-hints-wait-newline"}, "N",
+        "tokens to wait for a newline boundary after paragraph wait expires",
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_hints.wait_newline = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_WAIT_NEWLINE"));
+    add_opt(common_arg(
+        {"--reasoning-hints-wait-sentence"}, "N",
+        "tokens to wait for a '. ' sentence boundary after newline wait expires",
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_hints.wait_sentence = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_WAIT_SENTENCE"));
+    add_opt(common_arg(
+        {"--reasoning-hints-min-remaining-ratio"}, "N",
+        "skip a reasoning hint unless remaining budget is at least N times the hint token count (default: 20)",
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_hints.min_remaining_ratio = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_HINTS_MIN_REMAINING_RATIO"));
+    add_opt(common_arg(
         {"--chat-template"}, "JINJA_TEMPLATE",
         string_format(
             "set custom jinja chat template (default: template taken from model's metadata)\n"

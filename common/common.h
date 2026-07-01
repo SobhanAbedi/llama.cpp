@@ -6,6 +6,7 @@
 
 #include "ggml-opt.h"
 #include "ggml.h"
+#include "reasoning-budget.h"
 
 #include <set>
 #include <sstream>
@@ -278,6 +279,7 @@ struct common_params_sampling {
     std::vector<llama_token> reasoning_budget_forced;          // forced sequence (message + end tag)
     std::string              reasoning_budget_message;         // message injected before end tag when budget exhausted
     bool                     reasoning_control = false;        // create the budget sampler on demand so reasoning can be ended at runtime
+    common_reasoning_hints   reasoning_hints;
 
     bool backend_sampling = false;
 

@@ -147,6 +147,348 @@ static llama_token get_forced_token(struct llama_sampler * sampler, llama_token 
     return finite_token;
 }
 
+static bool sampler_is_forcing(struct llama_sampler * sampler, llama_token max_token, llama_token & forced_token) {
+    std::vector<llama_token_data> cur;
+    const size_t n_vocab = (size_t) max_token + 1;
+    for (size_t i = 0; i < n_vocab; i++) {
+        cur.emplace_back(llama_token_data{(llama_token) i, logf((float) (i + 1)), 0.0f});
+    }
+
+    llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+    llama_sampler_apply(sampler, &cur_p);
+
+    size_t finite_count = 0;
+    forced_token = LLAMA_TOKEN_NULL;
+    for (size_t i = 0; i < cur.size(); i++) {
+        if (std::isfinite(cur[i].logit)) {
+            finite_count++;
+            forced_token = cur[i].id;
+        }
+    }
+
+    return finite_count == 1;
+}
+
+static std::vector<llama_token> run_reasoning_sequence(
+        struct llama_sampler * sampler,
+        const std::vector<llama_token> & sequence,
+        llama_token max_token) {
+    std::vector<llama_token> forced;
+
+    for (llama_token token : sequence) {
+        llama_token forced_token;
+        if (sampler_is_forcing(sampler, max_token, forced_token)) {
+            forced.push_back(forced_token);
+            llama_sampler_accept(sampler, forced_token);
+        } else {
+            llama_sampler_accept(sampler, token);
+        }
+    }
+
+    return forced;
+}
+
+static common_reasoning_hints make_hints() {
+    common_reasoning_hints hints;
+    hints.enabled = true;
+    hints.wait_paragraph = 0;
+    hints.wait_newline = 0;
+    hints.wait_sentence = 0;
+    hints.min_remaining_ratio = 0;
+    return hints;
+}
+
+static std::string collect_hint_tokens(const std::vector<llama_token> & tokens) {
+    std::string result;
+    for (llama_token token : tokens) {
+        if (token == 'P' || token == 'L') {
+            result.push_back((char) token);
+        }
+    }
+    return result;
+}
+
+static void test_reasoning_hints_combined_schedule() {
+    const std::vector<llama_token> start = {300};
+    const std::vector<llama_token> end = {301};
+    const std::vector<llama_token> forced = {302, 301};
+
+    {
+        auto hints = make_hints();
+        hints.frequency_multiplier = 1;
+        hints.min_interval = 3;
+        hints.fixed_template = "P";
+        hints.log_intervals = 5;
+        hints.log_tail_templates = { "L", "L", "L", "L", "L" };
+
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 32, REASONING_BUDGET_IDLE, hints);
+        std::vector<llama_token> sequence(64, 'x');
+        sequence.insert(sequence.begin(), 300);
+        const auto forced_out = run_reasoning_sequence(sampler, sequence, 400);
+
+        GGML_ASSERT(collect_hint_tokens(forced_out) == "PLLLLL");
+        llama_sampler_free(sampler);
+    }
+
+    {
+        auto hints = make_hints();
+        hints.frequency_multiplier = 4;
+        hints.min_interval = 3;
+        hints.fixed_template = "P";
+        hints.log_intervals = 5;
+        hints.log_tail_templates = { "L", "L", "L", "L", "L" };
+
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 32, REASONING_BUDGET_IDLE, hints);
+        std::vector<llama_token> sequence(64, 'x');
+        sequence.insert(sequence.begin(), 300);
+        const auto forced_out = run_reasoning_sequence(sampler, sequence, 400);
+
+        GGML_ASSERT(collect_hint_tokens(forced_out) == "PPPLPLLLL");
+        llama_sampler_free(sampler);
+    }
+
+    fprintf(stderr, "  Test 'reasoning hints combined schedule' passed\n");
+}
+
+static void test_reasoning_hints_log_first_point() {
+    const std::vector<llama_token> start = {300};
+    const std::vector<llama_token> end = {301};
+    const std::vector<llama_token> forced = {302, 301};
+
+    auto hints = make_hints();
+    hints.frequency_multiplier = 1;
+    hints.min_interval = 3;
+    hints.fixed_template = "P";
+    hints.log_intervals = 4;
+    hints.log_first_point = 2;
+    hints.log_tail_templates = { "L", "L", "L", "L" };
+
+    auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 32, REASONING_BUDGET_IDLE, hints);
+    std::vector<llama_token> sequence(64, 'x');
+    sequence.insert(sequence.begin(), 300);
+    const auto forced_out = run_reasoning_sequence(sampler, sequence, 400);
+
+    GGML_ASSERT(collect_hint_tokens(forced_out) == "PPPPPLLLL");
+    llama_sampler_free(sampler);
+    fprintf(stderr, "  Test 'reasoning hints log first point' passed\n");
+}
+
+static void test_reasoning_hints_generated_log_tail_templates() {
+    const std::vector<llama_token> start = {300};
+    const std::vector<llama_token> end = {301};
+    const std::vector<llama_token> forced = {302, 301};
+
+    auto hints = make_hints();
+    hints.frequency_multiplier = 1;
+    hints.fixed_template = "F";
+    hints.log_intervals = 3;
+    hints.log_tail_templates = { "A", "B" };
+
+    auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 16, REASONING_BUDGET_IDLE, hints);
+    const auto forced_out = run_reasoning_sequence(sampler, {
+        300,
+        'x', 'x', 'x', 'x',
+        'x', 'x', 'x', 'x',
+        'x', 'x', 'x', 'x',
+        'x', 'x', 'x', 'x',
+        'x', 'x', 'x', 'x'
+    }, 400);
+
+    GGML_ASSERT(forced_out.size() >= 4);
+    GGML_ASSERT(forced_out[0] == 'F'); // periodic point before the first log point
+    GGML_ASSERT(forced_out[1] == 'F'); // first generated log point uses fixed-template fallback
+    GGML_ASSERT(forced_out[2] == 'A'); // custom tail template, assigned from the end
+    GGML_ASSERT(forced_out[3] == 'B'); // final custom tail template
+
+    llama_sampler_free(sampler);
+    fprintf(stderr, "  Test 'reasoning hints generated log tail templates' passed\n");
+}
+
+static void test_reasoning_hints_budget_adaptation() {
+    const std::vector<llama_token> start = {300};
+    const std::vector<llama_token> end = {301};
+    const std::vector<llama_token> forced = {302, 301};
+
+    auto hints = make_hints();
+    hints.fixed_template = "H";
+    hints.log_intervals = 1;
+
+    auto * sampler_16 = common_reasoning_budget_init(nullptr, start, end, forced, 16, REASONING_BUDGET_IDLE, hints);
+    const auto forced_16 = run_reasoning_sequence(sampler_16, {300, 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x'}, 400);
+    GGML_ASSERT(!forced_16.empty() && forced_16[0] == 'H');
+    llama_sampler_free(sampler_16);
+
+    auto * sampler_32 = common_reasoning_budget_init(nullptr, start, end, forced, 32, REASONING_BUDGET_IDLE, hints);
+    const auto forced_32 = run_reasoning_sequence(sampler_32, {300, 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x'}, 400);
+    GGML_ASSERT(forced_32.empty());
+    llama_sampler_free(sampler_32);
+
+    fprintf(stderr, "  Test 'reasoning hints budget adaptation' passed\n");
+}
+
+static void test_reasoning_hints_boundaries() {
+    const std::vector<llama_token> start = {300};
+    const std::vector<llama_token> end = {301};
+    const std::vector<llama_token> forced = {302, 301};
+
+    {
+        auto hints = make_hints();
+        hints.log_templates[0.1] = "P";
+        hints.wait_paragraph = 3;
+        hints.wait_newline = 0;
+        hints.wait_sentence = 0;
+
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 20, REASONING_BUDGET_IDLE, hints);
+        const auto forced_out = run_reasoning_sequence(sampler, {300, 'a', 'a', 'x', '\n', '\n', 'z'}, 400);
+        GGML_ASSERT(!forced_out.empty() && forced_out[0] == 'P');
+        llama_sampler_free(sampler);
+    }
+
+    {
+        auto hints = make_hints();
+        hints.log_templates[0.1] = "N";
+        hints.wait_paragraph = 1;
+        hints.wait_newline = 3;
+        hints.wait_sentence = 0;
+
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 20, REASONING_BUDGET_IDLE, hints);
+        const auto forced_out = run_reasoning_sequence(sampler, {300, 'a', 'a', 'x', '\n', 'z'}, 400);
+        GGML_ASSERT(!forced_out.empty() && forced_out[0] == 'N');
+        llama_sampler_free(sampler);
+    }
+
+    {
+        auto hints = make_hints();
+        hints.log_templates[0.1] = "S";
+        hints.wait_paragraph = 1;
+        hints.wait_newline = 1;
+        hints.wait_sentence = 3;
+
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 20, REASONING_BUDGET_IDLE, hints);
+        const auto forced_out = run_reasoning_sequence(sampler, {300, 'a', 'a', 'x', 'y', '.', ' ', 'z'}, 400);
+        GGML_ASSERT(!forced_out.empty() && forced_out[0] == 'S');
+        llama_sampler_free(sampler);
+    }
+
+    {
+        auto hints = make_hints();
+        hints.log_templates[0.1] = "I";
+        hints.wait_paragraph = 1;
+        hints.wait_newline = 1;
+        hints.wait_sentence = 1;
+
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 20, REASONING_BUDGET_IDLE, hints);
+        const auto forced_out = run_reasoning_sequence(sampler, {300, 'a', 'a', 'x', 'y', 'z', 'w'}, 400);
+        GGML_ASSERT(!forced_out.empty() && forced_out[0] == 'I');
+        llama_sampler_free(sampler);
+    }
+
+    fprintf(stderr, "  Test 'reasoning hints boundaries' passed\n");
+}
+
+static void test_reasoning_hints_skip_and_manual_force() {
+    const std::vector<llama_token> start = {300};
+    const std::vector<llama_token> end = {301};
+    const std::vector<llama_token> forced = {302, 301};
+
+    {
+        auto hints = make_hints();
+        hints.log_templates[0.2] = "long";
+        hints.min_remaining_ratio = 20;
+
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 10, REASONING_BUDGET_IDLE, hints);
+        const auto forced_out = run_reasoning_sequence(sampler, {300, 'a', 'a', 'b', 'b', 'c'}, 400);
+        GGML_ASSERT(forced_out.empty());
+        llama_sampler_free(sampler);
+    }
+
+    {
+        auto hints = make_hints();
+        hints.log_templates[0.1] = "H";
+        hints.wait_paragraph = 10;
+
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 20, REASONING_BUDGET_IDLE, hints);
+        llama_sampler_accept(sampler, 300);
+        llama_sampler_accept(sampler, 'a');
+        llama_sampler_accept(sampler, 'a');
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_PENDING_HINT_PARAGRAPH);
+        GGML_ASSERT(common_reasoning_budget_force(sampler));
+        GGML_ASSERT(get_forced_token(sampler, 400) == 302);
+        llama_sampler_free(sampler);
+    }
+
+    fprintf(stderr, "  Test 'reasoning hints skip and manual force' passed\n");
+}
+
+static void test_reasoning_hints_prefill() {
+    const std::vector<llama_token> start = {300};
+    const std::vector<llama_token> end = {301};
+    const std::vector<llama_token> forced = {302, 301};
+
+    auto hints = make_hints();
+    hints.log_templates[0.25] = "A";
+    hints.log_templates[0.5] = "B";
+
+    auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 20, REASONING_BUDGET_IDLE, hints);
+    common_reasoning_budget_prefill(sampler, {300, 'x', 'x', 'x', 'x', 'x', 'x'});
+
+    llama_token forced_token;
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+    GGML_ASSERT(!sampler_is_forcing(sampler, 400, forced_token));
+
+    const auto forced_out = run_reasoning_sequence(sampler, {'x', 'x', 'x', 'x', 'x', 'x'}, 400);
+    GGML_ASSERT(forced_out.size() == 1);
+    GGML_ASSERT(forced_out[0] == 'B');
+
+    llama_sampler_free(sampler);
+    fprintf(stderr, "  Test 'reasoning hints prefill' passed\n");
+}
+
+static void test_reasoning_budget_manual_force_is_terminal() {
+    const std::vector<llama_token> start = {300};
+    const std::vector<llama_token> end = {301};
+    const std::vector<llama_token> forced = {302, 301};
+
+    auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 20, REASONING_BUDGET_IDLE);
+    llama_sampler_accept(sampler, 300);
+    llama_sampler_accept(sampler, 'x');
+    GGML_ASSERT(common_reasoning_budget_force(sampler));
+
+    llama_sampler_accept(sampler, 302);
+    llama_sampler_accept(sampler, 301);
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+    llama_sampler_accept(sampler, 300);
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+    llama_sampler_free(sampler);
+    fprintf(stderr, "  Test 'reasoning budget manual force is terminal' passed\n");
+}
+
+static void test_reasoning_hints_clone_pending() {
+    const std::vector<llama_token> start = {300};
+    const std::vector<llama_token> end = {301};
+    const std::vector<llama_token> forced = {302, 301};
+
+    auto hints = make_hints();
+    hints.log_templates[0.1] = "C";
+    hints.wait_paragraph = 3;
+
+    auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 20, REASONING_BUDGET_IDLE, hints);
+    llama_sampler_accept(sampler, 300);
+    llama_sampler_accept(sampler, 'a');
+    llama_sampler_accept(sampler, 'a');
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_PENDING_HINT_PARAGRAPH);
+
+    auto * clone = llama_sampler_clone(sampler);
+    const auto forced_out = run_reasoning_sequence(clone, {'\n', '\n', 'z'}, 400);
+    GGML_ASSERT(!forced_out.empty() && forced_out[0] == 'C');
+
+    llama_sampler_free(clone);
+    llama_sampler_free(sampler);
+    fprintf(stderr, "  Test 'reasoning hints clone pending' passed\n");
+}
+
 static void test_reasoning_budget_clone_mid_counting() {
     const std::vector<llama_token> start = {100};
     const std::vector<llama_token> end = {101};
@@ -383,8 +725,17 @@ int main(void) {
     test_reasoning_budget_clone_mid_counting();
     test_reasoning_budget_clone_mid_forcing();
     test_reasoning_budget_force_manual();
+    test_reasoning_hints_combined_schedule();
+    test_reasoning_hints_log_first_point();
+    test_reasoning_hints_generated_log_tail_templates();
+    test_reasoning_hints_budget_adaptation();
+    test_reasoning_hints_boundaries();
+    test_reasoning_hints_skip_and_manual_force();
+    test_reasoning_hints_prefill();
+    test_reasoning_budget_manual_force_is_terminal();
+    test_reasoning_hints_clone_pending();
 
-    printf("OK (9 tests passed)\n");
+    printf("OK (17 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();
